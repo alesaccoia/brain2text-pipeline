@@ -6,6 +6,7 @@
 cd /mnt/20TB/asaccoia/brain2text || exit 1
 [ -f queue/NOBOOT ] && { echo "NOBOOT presente, esco"; exit 0; }
 screen -ls | grep -q 'b2t-v2-g' && { echo "worker gia' attivi"; exit 0; }
+rm -f queue/.busy_*
 for i in $(seq 30); do nvidia-smi >/dev/null 2>&1 && break; sleep 10; done
 
 flock queue/.lock python3 - <<'EOF'

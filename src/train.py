@@ -65,6 +65,7 @@ def get_args():
     p.add_argument('--extra', type=int, default=0, help='1 = aggiunge i blocchi Chang (prep_extra.py) al train')
     p.add_argument('--diphone', type=float, default=0.0, help='peso CTC sui difoni (0 = off); il resto va alla CTC sui fonemi marginalizzati')
     p.add_argument('--layerdrop', type=float, default=0.0, help='stochastic depth: prob. max di saltare un blocco')
+    p.add_argument('--crctc', type=float, default=0.0, help='CR-CTC: peso della consistenza KL tra due augmentazioni dello stesso batch (0 = off; il batch reale raddoppia)')
     return p.parse_args()
 
 
@@ -392,9 +393,16 @@ def main():
         X, lens = b['X'], b['lens']
         if a.time_warp > 0:
             X, lens = time_warp(X, lens, a, a.kernel)
-        X = augment(X, lens, a)
+        days = b['days']
+        if a.crctc > 0:
+            # due viste dello stesso batch con augmentazioni indipendenti (time warp condiviso)
+            X = torch.cat([augment(X.clone(), lens, a), augment(X.clone(), lens, a)])
+            lens = torch.cat([lens, lens]); days = torch.cat([days, days])
+            b = dict(b, Y=torch.cat([b['Y'], b['Y']]), ylens=torch.cat([b['ylens'], b['ylens']]))
+        else:
+            X = augment(X, lens, a)
         with torch.autocast('cuda', dtype=torch.float16, enabled=bool(a.amp)):
-            out, olens = model(X, b['days'], lens)
+            out, olens = model(X, days, lens)
         lp = out.float().log_softmax(-1)
         if a.diphone > 0:
             ld = ctc(lp.transpose(0, 1), diphone_targets(b['Y'], b['ylens']), olens, b['ylens'])
@@ -405,6 +413,14 @@ def main():
         if a.interctc > 0 and a.arch != 'gru':
             li = ctc(model.inter_out.float().log_softmax(-1).transpose(0, 1), b['Y'], olens, b['ylens'])
             loss = (1 - a.interctc) * loss + a.interctc * li
+        if a.crctc > 0:
+            n = lp.shape[0] // 2
+            T = lp.shape[1]
+            fm = (torch.arange(T, device=lp.device)[None] < olens[:n, None]).float()
+            l1, l2 = lp[:n], lp[n:]
+            kl = (l2.detach().exp() * (l2.detach() - l1)).sum(-1) + (l1.detach().exp() * (l1.detach() - l2)).sum(-1)
+            kl = ((kl * fm).sum(1) / b['ylens'][:n].clamp(min=1)).mean() * 0.5
+            loss = loss + a.crctc * kl
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
